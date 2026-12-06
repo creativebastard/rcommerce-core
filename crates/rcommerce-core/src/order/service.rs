@@ -1027,27 +1027,79 @@ impl OrderService {
                 .checked_mul(i64::from(item.pack_size))
                 .and_then(|u| i32::try_from(u).ok())
                 .ok_or_else(|| Error::validation("Refund quantity is too large"))?;
-            sqlx::query(
-                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+
+            // Restock through the release authority for reservation-backed
+            // stock. The legacy fallback below applies ONLY to an
+            // item with no reservation row in ANY status — never to one whose
+            // reservation is already released or fulfilled, so a refund after a
+            // cancel or fulfillment cannot restock twice.
+            let reservation = sqlx::query_as::<_, crate::inventory::StockReservation>(
+                "SELECT * FROM stock_reservations \
+                 WHERE order_id = $1 AND product_id = $2 AND variant_id IS NOT DISTINCT FROM $3 \
+                 LIMIT 1",
             )
-            .bind(units)
+            .bind(order_id)
             .bind(item.product_id)
-            .execute(&mut *transaction)
-            .await?;
-            let updated = sqlx::query(
-                "UPDATE inventory_levels SET available_quantity = available_quantity + $3, updated_at = NOW() \
-                 WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4",
-            )
-            .bind(item.product_id)
-            .bind(location_id)
-            .bind(units)
             .bind(item.variant_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await?;
-            if updated.rows_affected() == 0 {
+
+            let restocked = match reservation {
+                Some(res) if res.status == crate::inventory::ReservationStatus::Committed => {
+                    // Release is the single restock authority: available += units,
+                    // reserved -= units, inside this same transaction so the
+                    // atomic rollback still holds.
+                    self.inventory_service
+                        .release_reservation_on(res.id, units, &mut transaction)
+                        .await?
+                }
+                Some(_) => {
+                    // Claim already ended (released/fulfilled) or never moved
+                    // stock (active/expired): no restock, no phantom stock.
+                    false
+                }
+                None => {
+                    // LEGACY FALLBACK — remove in the single-source step: an
+                    // order item with no reservation row in any status
+                    // (legacy/admin-created orders) restocks available directly.
+                    let updated = sqlx::query(
+                        "UPDATE inventory_levels SET available_quantity = available_quantity + $3, updated_at = NOW() \
+                         WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4",
+                    )
+                    .bind(item.product_id)
+                    .bind(location_id)
+                    .bind(units)
+                    .bind(item.variant_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                    if updated.rows_affected() == 0 {
+                        sqlx::query(
+                            "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
+                             VALUES ($1, $2, $3, $4, $5, 0)",
+                        )
+                        .bind(Uuid::new_v4())
+                        .bind(item.product_id)
+                        .bind(item.variant_id)
+                        .bind(location_id)
+                        .bind(units)
+                        .execute(&mut *transaction)
+                        .await?;
+                    }
+                    true
+                }
+            };
+
+            if restocked {
                 sqlx::query(
-                    "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
-                     VALUES ($1, $2, $3, $4, $5, 0)",
+                    "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+                )
+                .bind(units)
+                .bind(item.product_id)
+                .execute(&mut *transaction)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
+                     VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
                 )
                 .bind(Uuid::new_v4())
                 .bind(item.product_id)
@@ -1057,17 +1109,6 @@ impl OrderService {
                 .execute(&mut *transaction)
                 .await?;
             }
-            sqlx::query(
-                "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
-                 VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
-            )
-            .bind(Uuid::new_v4())
-            .bind(item.product_id)
-            .bind(item.variant_id)
-            .bind(location_id)
-            .bind(units)
-            .execute(&mut *transaction)
-            .await?;
         }
         transaction.commit().await?;
         Ok(true)
@@ -1107,6 +1148,11 @@ impl OrderService {
             .bind(order_id)
             .execute(self.db.pool())
             .await?;
+
+        // Fulfillment ends the committed reservations' claim on stock: the
+        // goods leave, so reserved_quantity drops (available unchanged) and
+        // the reservations become 'fulfilled'.
+        self.fulfill_inventory_reservations(order_id).await?;
 
         // Dispatch fulfillment created event
         self.event_dispatcher
@@ -1342,7 +1388,27 @@ impl OrderService {
 
         for reservation in reservations {
             self.inventory_service
-                .release_reservation(reservation.id)
+                .release_reservation(reservation.id, reservation.quantity)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// End the committed reservations' claim on stock when the order is
+    /// fulfilled: reserved_quantity drops by the fulfilled units (available
+    /// unchanged) and the reservations become 'fulfilled'.
+    async fn fulfill_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
+        let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+        )
+        .bind(order_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for reservation in reservations {
+            self.inventory_service
+                .fulfill_reservation(reservation.id, reservation.quantity)
                 .await?;
         }
 
